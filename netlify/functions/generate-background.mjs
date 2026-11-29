@@ -37,7 +37,8 @@ export default async (req) => {
     const text = typeof body.text === "string" ? body.text.slice(0, 60000) : "";
     const images = Array.isArray(body.images) ? body.images.slice(0, 8) : [];
     if (!text.trim() && !images.length) return fail("empty");
-    if (!process.env.ANTHROPIC_API_KEY) return fail("no_key");
+    const useGemini = !!process.env.GEMINI_API_KEY;
+    if (!useGemini && !process.env.ANTHROPIC_API_KEY) return fail("no_key");
 
     // daily cap per teacher so a leaked account cannot burn the API budget
     const users = st("users");
@@ -48,25 +49,39 @@ export default async (req) => {
     rec.gen = { day: g.day, n: g.n + 1 };
     await users.setJSON(user.email, rec);
 
-    const content = [];
+    const promptText = buildPrompt(count, !!text.trim()) + (text.trim() ? "\n\n=== MATERIAL ===\n" + text : "");
+    const imgs = [];
     for (const img of images) {
       const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/.exec(String(img));
-      if (m) content.push({ type: "image", source: { type: "base64", media_type: m[1], data: m[2] } });
+      if (m) imgs.push({ mime: m[1], data: m[2] });
     }
-    content.push({ type: "text", text: buildPrompt(count, !!text.trim()) + (text.trim() ? "\n\n=== MATERIAL ===\n" + text : "") });
 
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": process.env.ANTHROPIC_API_KEY,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ model: MODEL(), max_tokens: 12000, messages: [{ role: "user", content }] }),
-    });
-    if (!r.ok) return fail("api_" + r.status);
-    const data = await r.json();
-    const out = parseJson((data.content || []).map((c) => c.text || "").join(""));
+    let raw;
+    if (useGemini) {
+      const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+      const parts = imgs.map((i) => ({ inline_data: { mime_type: i.mime, data: i.data } }));
+      parts.push({ text: promptText });
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "x-goog-api-key": process.env.GEMINI_API_KEY, "content-type": "application/json" },
+        body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: "application/json", maxOutputTokens: 16000 } }),
+      });
+      if (!r.ok) return fail("api_" + r.status);
+      const data = await r.json();
+      raw = ((data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || []).map((p) => p.text || "").join("");
+    } else {
+      const content = imgs.map((i) => ({ type: "image", source: { type: "base64", media_type: i.mime, data: i.data } }));
+      content.push({ type: "text", text: promptText });
+      const r = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify({ model: MODEL(), max_tokens: 12000, messages: [{ role: "user", content }] }),
+      });
+      if (!r.ok) return fail("api_" + r.status);
+      const data = await r.json();
+      raw = (data.content || []).map((c) => c.text || "").join("");
+    }
+    const out = parseJson(raw);
     const questions = (out.questions || [])
       .filter((q) => q && typeof q.q === "string" && Array.isArray(q.options) && q.options.length === 4 && Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4)
       .slice(0, count)
